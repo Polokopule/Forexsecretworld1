@@ -165,7 +165,6 @@ firebase.auth().onAuthStateChanged(async function(user){
   }
   currentUser=user;
 
-  // User info
   try{
     const snap=await firebase.database().ref("users/"+user.uid).once("value");
     const data=snap.val()||{};
@@ -183,28 +182,52 @@ async function loadTradingAccount(user){
   try{
     let uid2=null,userData=null;
 
-    // 1) uid2 link: users/{authUid}/uid2
-    const linkSnap=await firebase.database()
-      .ref("users/"+user.uid+"/uid2").once("value");
-    if(linkSnap.exists())uid2=linkSnap.val();
+    const profileSnap=await firebase.database()
+      .ref("users/"+user.uid).once("value");
+    const profile=profileSnap.val()||{};
+    const myName=(profile.name||profile.fullName||"").trim().toLowerCase();
+    const myEmail=(user.email||profile.email||"").trim().toLowerCase();
 
-    if(uid2){
-      const snap=await firebase.database().ref("users/"+uid2).once("value");
-      if(snap.exists())userData=snap.val();
+    // 1) Direct copy under user: users/{uid}/tradingAccount
+    if(profile.tradingAccount&&profile.tradingAccount.accountNumber){
+      userData=profile.tradingAccount;
+      uid2=profile.uid2||"account";
     }
 
-    // 2) Fallback: search by ownerUid or email, then repair link
-    if(!userData||!userData.accountNumber){
+    // 2) uid2 link
+    if(!userData&&profile.uid2){
+      const snap=await firebase.database()
+        .ref("users/"+profile.uid2).once("value");
+      if(snap.exists()&&snap.val().accountNumber){
+        uid2=profile.uid2;userData=snap.val();
+      }
+    }
+
+    // 3) Search all trading accounts: ownerUid, email, or name
+    if(!userData){
       const allSnap=await firebase.database().ref("users").once("value");
       const all=allSnap.val()||{};
-      for(const key in all){
-        const acc=all[key];
-        if(acc&&acc.accountNumber&&
-          (acc.ownerUid===user.uid||acc.email===user.email)){
-          uid2=key;userData=acc;
-          await firebase.database().ref("users/"+user.uid+"/uid2").set(uid2);
-          break;
-        }
+      const accounts=Object.keys(all)
+        .filter(key=>all[key]&&all[key].accountNumber)
+        .map(key=>({key,...all[key]}));
+
+      let match=
+        accounts.find(a=>a.ownerUid===user.uid) ||
+        accounts.find(a=>myEmail&&
+          String(a.email||"").trim().toLowerCase()===myEmail);
+
+      if(!match&&myName){
+        const byName=accounts.filter(a=>
+          String(a.name||"").trim().toLowerCase()===myName);
+        if(byName.length===1)match=byName[0];
+      }
+
+      if(match){
+        uid2=match.key;userData=match;
+        await firebase.database().ref("users/"+user.uid).update({
+          uid2:uid2,
+          tradingAccount:userData
+        });
       }
     }
 
@@ -230,7 +253,6 @@ async function loadTradingAccount(user){
         <td style="color:${fee==='Paid'?'green':'red'};font-weight:bold">${fee}</td>
       </tr>`;
 
-    // Main balance follows trading account if not set separately
     const mainEl=document.getElementById("mainBalance");
     if(mainEl.textContent==="$0.00"){
       mainEl.textContent="$"+Number(userData.balance||0).toFixed(2);
@@ -242,11 +264,11 @@ async function loadTradingAccount(user){
     }
   }catch(err){
     console.error("Error loading trading account:",err);
-    tbody.innerHTML="<tr><td colspan='5'>Error loading trading account</td></tr>";
+    tbody.innerHTML="<tr><td colspan='5'>Error: "+err.message+
+      "<br>UID: "+user.uid+"<br>Email: "+user.email+"</td></tr>";
   }
 }
 
-// Request funds: status page if already requested or already has account
 async function handleRequestFunds(e){
   e.preventDefault();
   if(!currentUser)return;
